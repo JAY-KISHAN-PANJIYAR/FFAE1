@@ -1,0 +1,67 @@
+import streamlit as st
+import pandas as pd
+import geopandas as gpd
+import osmnx as ox
+from geopy.geocoders import Nominatim
+from geopy.extra.rate_limiter import RateLimiter
+from io import BytesIO
+
+st.set_page_config(page_title="Commercial Rooftop Finder (MA)")
+st.title("Commercial Rooftop Finder • Massachusetts")
+
+town = st.text_input("Town name", "Waltham")
+min_area = st.number_input("Min roof area (sq ft)", min_value=10000, value=50000, step=5000)
+do_reverse = st.checkbox("Include addresses (reverse geocode — slower)", value=True)
+
+@st.cache_data(show_spinner=False)
+def fetch_buildings(town_name, min_area_ft2, need_reverse):
+    tags = {'building': True}
+    gdf = ox.features_from_place(f"{town_name}, Massachusetts, USA", tags=tags).to_crs(epsg=26986)
+
+    # commercial-ish
+    commercial_tags = ['retail','office','industrial','commercial','warehouse','yes','school','public','civic','hospital']
+    gdf = gdf[gdf['building'].isin(commercial_tags)].copy()
+
+    # area (ft²)
+    gdf["area_sqft"] = gdf.geometry.area * 10.7639
+    gdf = gdf[gdf["area_sqft"] >= min_area_ft2].copy()
+
+    # coords for centroids
+    gdf = gdf.to_crs(epsg=4326)
+    gdf["Latitude"] = gdf.geometry.centroid.y
+    gdf["Longitude"] = gdf.geometry.centroid.x
+
+    if need_reverse and len(gdf) > 0:
+        geolocator = Nominatim(user_agent="solar_roof_area")
+        reverse = RateLimiter(geolocator.reverse, min_delay_seconds=1)
+        def addr(lat, lon):
+            try:
+                loc = reverse((lat, lon))
+                return loc.address if loc else "Address not found"
+            except Exception:
+                return "Error in geocoding"
+        gdf["Address"] = [addr(lat, lon) for lat, lon in zip(gdf["Latitude"], gdf["Longitude"])]
+    else:
+        gdf["Address"] = "(skipped)"
+
+    df = gdf[["Latitude","Longitude","area_sqft","Address"]].rename(columns={"area_sqft":"Roof Area (sqft)"}).to_pandas()
+    return df
+
+if st.button("Run"):
+    with st.spinner("Finding big commercial rooftops…"):
+        try:
+            df = fetch_buildings(town, min_area, do_reverse)
+            st.success(f"Found {len(df)} buildings.")
+            st.dataframe(df, use_container_width=True)
+
+            buf = BytesIO()
+            df.to_excel(buf, index=False)
+            st.download_button(
+                "Download Excel",
+                data=buf.getvalue(),
+                file_name=f"{town}_commercial_rooftops.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+        except Exception as e:
+            st.error(f"Error: {e}")
+            st.stop()
